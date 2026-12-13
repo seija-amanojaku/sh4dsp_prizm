@@ -8,7 +8,7 @@ use crate::diagf;
 use crate::lexer::*;
 use crate::ir::*;
 use crate::lexer::Loc;
-use crate::TargetAPI;
+use crate::targets::{Os, TargetAPI};
 use crate::params::*;
 use crate::arena;
 
@@ -68,12 +68,28 @@ pub struct FAssembler {
 }
 
 pub unsafe fn get_apis(targets: *mut Array<TargetAPI>) {
-    da_append(targets, TargetAPI {
+    da_append(targets, TargetAPI::V1 {
         name: c!("sh4dsp-prizm"),
         file_ext: c!(".g3a"),
         new,
-        build: generate_program,
-        run: run,
+        // TODO: ideally we would have something like Os::Freestanding. Os::Darwin is used as an placeholder
+        build: |gen, program, program_path, garbage_base, nostdlib, debug| {
+            generate_program(gen, program, program_path, garbage_base, Os::Darwin, nostdlib, debug)
+        },
+        run: |gen, program_path, run_args| {
+            run(gen, program_path, run_args, Os::Darwin)
+        },
+    });
+    da_append(targets, TargetAPI::V1 {
+        name: c!("sh4eb-linux"),
+        file_ext: c!(""),
+        new,
+        build: |gen, program, program_path, garbage_base, nostdlib, debug| {
+            generate_program(gen, program, program_path, garbage_base, Os::Linux, nostdlib, debug)
+        },
+        run: |gen, program_path, run_args| {
+            run(gen, program_path, run_args, Os::Linux)
+        },
     });
 }
 pub unsafe fn new(a: *mut arena::Arena, args: *const [*const c_char]) -> Option<*mut c_void> {
@@ -155,7 +171,7 @@ pub unsafe fn asm_write32(asm: *mut FAssembler, val: u32) {
 }
 
 macro_rules! instruction_set_matcher {
-    ( 
+    (
         $(
             $instr:ident: $mask:literal,$prefix:expr,
             ($(
@@ -214,12 +230,12 @@ macro_rules! instruction_set_matcher {
             let mut cursor: *const c_char   = input;
 
             while isspace(*cursor as i32) != 0 && *cursor != 0 { cursor = cursor.add(1); }
-            if *cursor == ('@' as c_char) { 
+            if *cursor == ('@' as c_char) {
                 cursor = cursor.add(1);
                 if *cursor != ('(' as c_char) { return None; }
                 cursor = cursor.add(1);
                 let _ = *cursor;                // Shut up, Rust!
-                
+
                 if let Some((off,ncursor)) = try_matchu8(cursor) {
                     cursor = ncursor;
 
@@ -308,8 +324,8 @@ macro_rules! instruction_set_matcher {
                 // now try matching a register
                 if let Some((reg,ncursor)) = try_matchreg(cursor) {
                     cursor = ncursor;
-                    let disprm: DispRN8 = 
-                        ((off & 0xFF) as DispRN8) | 
+                    let disprm: DispRN8 =
+                        ((off & 0xFF) as DispRN8) |
                         (((reg & 0xF) as DispRN8) << 8) as DispRN8;
 
                     if let Some(ncursor) = try_matchkeyword(cursor, c!(")")) {
@@ -344,8 +360,8 @@ macro_rules! instruction_set_matcher {
                 // now try matching a register
                 if let Some((reg,ncursor)) = try_matchreg(cursor) {
                     cursor = ncursor;
-                    let disprm: DispRM = 
-                        ((off & 0xF) as DispRM) | 
+                    let disprm: DispRM =
+                        ((off & 0xF) as DispRM) |
                         (((reg & 0xF) as DispRM) << 4) as DispRM;
 
                     if let Some(ncursor) = try_matchkeyword(cursor, c!(")")) {
@@ -366,7 +382,7 @@ macro_rules! instruction_set_matcher {
                 return Some(((reg as DispRN1) | (off << 4) as DispRN1, ncursor));
             }
             None
-        } 
+        }
         pub unsafe fn try_matchregi(input: *const c_char) -> Option<(RegisterI,*const c_char)> {
             let mut cursor: *const c_char   = input;
             while isspace(*cursor as i32) != 0 && *cursor != 0 { cursor = cursor.add(1); }
@@ -442,7 +458,7 @@ macro_rules! instruction_set_matcher {
             let mut cursor: *const c_char  = input;
             while isspace(*cursor as i32) != 0 && *cursor != 0 { cursor = cursor.add(1); }
 
-            // We shall assume decimal by default, with 
+            // We shall assume decimal by default, with
             //  - b[NUM] being binary
             //  - x[NUM] being hexadecimal
             return match *cursor as u8 {
@@ -471,7 +487,7 @@ macro_rules! instruction_set_matcher {
             let mut cursor: *const c_char  = input;
             while isspace(*cursor as i32) != 0 && *cursor != 0 { cursor = cursor.add(1); }
 
-            // We shall assume decimal by default, with 
+            // We shall assume decimal by default, with
             //  - b[NUM] being binary
             //  - x[NUM] being hexadecimal
             //  - -[NUM] being negative decimal
@@ -632,7 +648,7 @@ macro_rules! instruction_set_matcher {
                     let _ = i;                          // ... and i
                     if parsed {
                         return Some(Instruction::$instr{$($name: $name),*});
-                    } 
+                    }
                 }
             )*
             None
@@ -664,7 +680,7 @@ pub type DispR0     = Register;     // @(r0,rN) (stored as rN, this is purely ju
                                     // dealt with by the assembler itself.
 
 // "fake" types, which don't correspond to anything
-// Pseudo-registers here refers to registers outside the r* (EXCLUDING the banked registers) that 
+// Pseudo-registers here refers to registers outside the r* (EXCLUDING the banked registers) that
 // the architecture may refer to for some operations, and are treated as arguments in the
 // assembler, but aren't explicitely written
 pub type Dummy      = u8;           // no-args
@@ -686,7 +702,7 @@ instruction_set_matcher! {
     // than a singular instruction
     MoveVarToReg        : 0b1100_0011_1111_1111, "mov",     (Var:var:0, Register:n:0);
 
-    // name             :  OR mask              prefix    arguments...... 
+    // name             :  OR mask              prefix    arguments......
     MoveRegToReg        : 0b0110_0000_0000_0011, "mov",     (Register:m:4, Register:n:8);
     MoveImmToReg        : 0b1110_0000_0000_0000, "mov",     (Sext8:imm8:0, Register:n:8);
 
@@ -762,7 +778,7 @@ instruction_set_matcher! {
     Div0s               : 0b0010_0000_0000_0111, "div0s",   (Register:m:4, Register:n:8);
     Div0u               : 0b0000_0000_0001_1001, "div0u",   (Dummy:dummy:16);
     Div1                : 0b0011_0000_0000_0100, "div1",    (Register:m:4, Register:n:8);
-    
+
 
     // Logic operations
     AndRegWithReg       : 0b0010_0000_0000_1001, "and",     (Register:m:4, Register:n:8);
@@ -823,6 +839,8 @@ instruction_set_matcher! {
 
     // System control instructions
 
+    TrapA : 0b1100_0011_0000_0000, "trapa", (u8:imm:0);
+
     // sts.l pr, @-rN
     StsPRToSReg           : 0b0100_0000_0010_0010, "sts.l",   (PR:dummy:16,SRegister:n:8);
 
@@ -868,7 +886,7 @@ pub unsafe fn write_nextsym(asm: *mut FAssembler) -> u8 {
     off += 2;
     while (((*asm).output).count+2+(off as usize)) % 4 != 0 { off += 2; }
     off += 8;
-    
+
     // Now have an offset from our count to the next symbol
     off
 }
@@ -912,7 +930,7 @@ pub unsafe fn next_trampoline(assembler: *mut FAssembler) {
 pub unsafe fn next_symbol(assembler: *mut FAssembler, sym: *const c_char) -> usize {
     let index = (*assembler).next_litteral;
     // Write a dirty "trampoline"
-    
+
     // TODO: Fix fun nop issues
 
     assemble_instruction(assembler, Instruction::Nop{dummy: 0});
@@ -997,7 +1015,7 @@ pub unsafe fn load_arg_to_reg(arg: Arg, reg: Register, _loc: Loc, assembler: *mu
             } else {
                 // TODO: Manage this through loading a literal into a register and adding it if
                 // possible
-                if offset != 0 { 
+                if offset != 0 {
                     assemble_instruction(assembler, Instruction::AddImmWithReg{imm: offset as u8, n: reg});
                 }
             }
@@ -1078,9 +1096,9 @@ pub unsafe fn generate_function(name: *const c_char, _name_loc: Loc, params_coun
                 }
                 assemble_instruction(&mut assembler, Instruction::MoveRegToReg{m: 14, n: 15});
                 assemble_instruction(&mut assembler, Instruction::LdsRegIToPR{n: 15, dummy: 0});
-                for i in 8..15 { 
+                for i in 8..15 {
                     let j = (14 - i) + 8;
-                    assemble_instruction(&mut assembler, Instruction::MovlRegIToReg{m: 15, n: j }); 
+                    assemble_instruction(&mut assembler, Instruction::MovlRegIToReg{m: 15, n: j });
                 }
 
                 // Delay slot jumpscare
@@ -1291,7 +1309,7 @@ pub unsafe fn generate_function(name: *const c_char, _name_loc: Loc, params_coun
             }
             Op::ExternalAssign{name, arg} => {
                 load_arg_to_reg(arg, 0, op.loc, &mut assembler, false);
-                assemble_instruction(&mut assembler, 
+                assemble_instruction(&mut assembler,
                     Instruction::MovlPCRelToReg{disp: (write_nextsym(&mut assembler)>>2)-1, n: 1}
                 );
                 next_symbol(&mut assembler, name);
@@ -1347,7 +1365,7 @@ pub unsafe fn generate_function(name: *const c_char, _name_loc: Loc, params_coun
                 // to ensure those jumps are always addressible (but I still think they should
                 // be managed properly :3)
                 let label = temp_sprintf(c!("%s.label_%zu"), name, label);
-                assemble_instruction(&mut assembler, 
+                assemble_instruction(&mut assembler,
                     Instruction::MovlPCRelToReg{disp: (write_nextsym(&mut assembler)>>2)-1, n: 0}
                 );
                 next_symbol(&mut assembler, label);
@@ -1360,7 +1378,7 @@ pub unsafe fn generate_function(name: *const c_char, _name_loc: Loc, params_coun
                 // r0 = cond
                 // r1 = label address
                 let label = temp_sprintf(c!("%s.label_%zu"), name, label);
-                assemble_instruction(&mut assembler, 
+                assemble_instruction(&mut assembler,
                     Instruction::MovlPCRelToReg{disp: (write_nextsym(&mut assembler)>>2)-1, n: 1}
                 );
                 next_symbol(&mut assembler, label);
@@ -1387,9 +1405,9 @@ pub unsafe fn generate_function(name: *const c_char, _name_loc: Loc, params_coun
     assemble_instruction(&mut assembler, Instruction::MoveImmToReg{imm8: 0, n: 0});
     assemble_instruction(&mut assembler, Instruction::MoveRegToReg{m: 14, n: 15});
     assemble_instruction(&mut assembler, Instruction::LdsRegIToPR{n: 15, dummy: 0});
-    for i in 8..15 { 
+    for i in 8..15 {
         let j = (14 - i) + 8;
-        assemble_instruction(&mut assembler, Instruction::MovlRegIToReg{m: 15, n: j }); 
+        assemble_instruction(&mut assembler, Instruction::MovlRegIToReg{m: 15, n: j });
     }
 
     // Delay slot jumpscare
@@ -1407,6 +1425,7 @@ pub unsafe fn generate_funcs(funcs: *const [Func], c: *const Program, gas: *mut 
         }
 
         if addr % 4 != 0 { addr += 4-(addr%4); }
+         log(Log_Level::INFO, c!("sh4: generated symbol 'start' with address 0x%x"), addr);
         let func = generate_function((*funcs)[i].name, (*funcs)[i].name_loc, (*funcs)[i].params_count, (*funcs)[i].auto_vars_count, da_slice((*funcs)[i].body), c, gas, addr);
         addr += func.output.count as u32;
         da_append(&mut (*gas).functions, func);
@@ -1499,8 +1518,9 @@ pub unsafe fn provide_symbol(gassembler: *mut GAssembler, sym: *const c_char, va
     sb_appendf(&mut symb.symbol, c!("%s"), sym);
     da_append(&mut (*gassembler).symbols, symb);
 }
+
 pub unsafe fn generate_program(
-    flags: *mut c_void, c: *const Program, program_path: *const c_char, _garbage_base: *const c_char,
+    flags: *mut c_void, c: *const Program, program_path: *const c_char, _garbage_base: *const c_char, os: Os,
     _nostdlib: bool, _debug: bool,
 ) -> Option<()> {
     let mut output_raw: String_Builder = zeroed();
@@ -1568,10 +1588,61 @@ pub unsafe fn generate_program(
         }
     }
 
-    generate_g3a(output, g3aflags, program_path);
+    match os {
+        Os::Windows => { unreachable!(); }
+        Os::Darwin  => { generate_g3a(output, g3aflags, program_path); }
+        Os::Linux   => { generate_elf(output, program_path); }
+    }
+
     Some(())
 }
 
+
+pub unsafe fn generate_elf(code: *mut String_Builder, output_file: *const c_char) -> Option<()> {
+    let mut out: String_Builder = zeroed();
+    let code_size = (*(code)).count as u32;
+
+    // ELF Header
+    write_u8(&mut out, 0x7F, false);
+    write_string(&mut out, c!("ELF"), false);
+    write_u8(&mut out, 1, false);         // 32 bit
+    write_u8(&mut out, 2, false);         // msb
+    write_u8(&mut out, 1, false);         // VERSION
+    write_u8(&mut out, 0, false);         // OS/ABI: None/SystemV
+    write_u64(&mut out, 0, false);        // ABI Version + Padding
+    write_u16(&mut out, 2, false);        // Executable
+    write_u16(&mut out, 0x2A, false);     // SuperH
+    write_u32(&mut out, 1, false);        // ELF Version
+    write_u32(&mut out, 0x400054, false); // Entry point offset
+    write_u32(&mut out, 52, false);       // Program Header Table offset
+    write_u32(&mut out, 0x0, false);      // Section Header Table offset
+    write_u32(&mut out, 0, false);        // Flags
+    write_u16(&mut out, 52, false);       // Elf header size
+    write_u16(&mut out, 32, false);       // Program header size
+    write_u16(&mut out, 1, false);        // Program header count
+    write_u16(&mut out, 0, false);        // Section header size
+    write_u16(&mut out, 0, false);        // Section header count
+    write_u16(&mut out, 0, false);        // String table index in section header
+
+    // Program Header
+    write_u32(&mut out, 0x1, false);            // Loadable Segment
+    write_u32(&mut out, 0, false);              // Offset in file
+    write_u32(&mut out, 0x400000, false);       // Virtual Address
+    write_u32(&mut out, 0x400000, false);       // Physical Address
+    write_u32(&mut out, 84 + code_size, false); // Segment size in file (in bytes)
+    write_u32(&mut out, 84 + code_size, false); // Segment size in memory
+    write_u32(&mut out, 0x5, false);            // Executable & Readable
+    write_u32(&mut out, 0x10000, false);        // Alignment
+
+    // Here, we assume the code is aligned to 4.
+    for i in 0..(*code).count {
+        write_u8(&mut out, *((*code).items.add(i)) as u8, false);
+    }
+
+
+    write_entire_file(output_file, out.items as *const c_void, out.count)?;
+    Some(())
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1617,6 +1688,13 @@ pub unsafe fn write_u32(output: *mut String_Builder, val: u32, is_header: bool) 
         write_u8(output, byte, is_header);
     }
 }
+pub unsafe fn write_u64(output: *mut String_Builder, val: u64, is_header: bool) {
+    for i in 0..8 {
+        let byte: u8 = ((val >> (8 * (7 - i))) & 0xFF) as u8;
+        write_u8(output, byte, is_header);
+    }
+}
+
 pub unsafe fn write_string(output: *mut String_Builder, val: *const c_char, is_header: bool) {
     let len = strlen(val);
     for i in 0..len {
@@ -1661,9 +1739,9 @@ pub unsafe fn write_g3a(output: *mut String_Builder, addin: *const G3A) {
     // Checksum of 8 16-bit words from 0x7100
     // 0x7100 -> 0x100 (add-in space)
     let mut sumw: u16 = 0x0000;
-    for i in 0..8 { 
+    for i in 0..8 {
         let word = read_16(addin, 0x100 + i * 2);
-        sumw = sumw.wrapping_add(word); 
+        sumw = sumw.wrapping_add(word);
     }
     write_u16(output, sumw, true);
     for _i in 0..8 { write_u8(output, 0x69, false); }
@@ -1686,7 +1764,7 @@ pub unsafe fn write_g3a(output: *mut String_Builder, addin: *const G3A) {
     for _i in 0..14 { write_u8(output, 0x69, false); }
 
     let name_len = strlen((*(*addin).flags).name);
-    for i in 0..16 { 
+    for i in 0..16 {
         if i < name_len && i != 15 {
             write_u8(output, *((*(*addin).flags).name.add(i)) as u8, false);
         } else {
@@ -1712,7 +1790,7 @@ pub unsafe fn write_g3a(output: *mut String_Builder, addin: *const G3A) {
         write_string(output, c!("@BG3AKOGASA"), false);
     }
     for _lang in 0..8 {
-        for i in 0..24 { 
+        for i in 0..24 {
             if i < name_len && i != 23 {
                 write_u8(output, *((*(*addin).flags).name.add(i)) as u8, false);
             } else {
@@ -1741,7 +1819,7 @@ pub unsafe fn write_g3a(output: *mut String_Builder, addin: *const G3A) {
 
     // More eAct nonsense
     for _lang in 0..8 {
-        for i in 0..36 { 
+        for i in 0..36 {
             if i < name_len && i != 35 {
                 write_u8(output, *((*(*addin).flags).name.add(i)) as u8, false);
             } else {
@@ -1755,7 +1833,7 @@ pub unsafe fn write_g3a(output: *mut String_Builder, addin: *const G3A) {
     for _i in 0..0x92C { write_u8(output, 0x55, false); }
 
     let filename_len = strlen((*addin).filename);
-    for i in 0..0x144 { 
+    for i in 0..0x144 {
         if i < filename_len && i != 0x144 {
             write_u8(output, *((*addin).filename.add(i)) as u8, false);
         } else {
@@ -1797,7 +1875,7 @@ pub unsafe fn write_g3a(output: *mut String_Builder, addin: *const G3A) {
     rewrite_u32(output, checksum_addr, checksum, false);
 }
 pub unsafe fn generate_g3a(binary: *mut String_Builder, flags: *mut G3AFlags, output_file: *const c_char) -> Option<()> {
-    let mut g3a: G3A = zeroed();    
+    let mut g3a: G3A = zeroed();
     let mut g3a_out: String_Builder = zeroed();
     let mut bin_in: String_Builder = *binary;
 
@@ -2579,52 +2657,63 @@ pub mod sh4 {
 
 }
 
-pub unsafe fn run(_flags: *mut c_void, program_path: *const c_char, _run_args: *const [*const c_char]) -> Option<()> {
-    // TODO: implement accepting command line arguments (although in the context of the Prizm,
-    // arguments are a pretty (Heian) alien concept...)
-    let stream = stdout();
-    let mut output_raw: String_Builder = zeroed();
-    let output: *mut String_Builder = &mut output_raw;
-    (*output).count = 0;
-    read_entire_file(program_path, output)?;
-
-
-    sh4::load_addin(*output, stream);
-    sh4::reset();
-
-    while sh4::CPU.pc != 0xFFFFFFFF { // The convetion is stop executing when pc == 0xFFFFFFFF
-        if sh4::CPU.pc == 0x80020070 {
-            // TODO: Consider having a syscall handler that tries to use raylib for Bdisp syscalls
-            // and other text related shenanigans. If anyone wants to have a little fun homework
-            // exercice, I recommend that they look at the following pages I left here:
-            //      - https://prizm.cemetech.net/Syscalls/ for a list of known syscalls on the
-            //      Prizm
-            //      - libb/sh4dsp-prizm.b has a list of all syscalls *used by B* and their
-            //      parameters
-            //      - https://prizm.cemetech.net/Technical_Documentation/Display/ for some basic
-            //      display specs
-            //      - https://git.planet-casio.com/Lephenixnoir/mq for a more complete Prizm
-            //      emulator. Due to its nature (it runs gint add-ins, which are mostly independent
-            //      from the Prizm OS), it mostly aims at emulating hardware, and not OS
-            //      interfaces.A
-            //      - https://shared-ptr.com/sh_insns.html for a general SHx instruction set. If
-            //      you want to implement more instructions, ONLY follow those marked as SH4A or
-            //      DSP. Do NOT try to implement ANY instructions linked to floating-point
-            //      arithmetic.
-            //
-            let syscall_id: u32 = sh4::CPU.r[0];
-            fprintf(stream, c!("UMIMPLEMENTED SYSCALL ID: %04X\n"), syscall_id as c_uint);
-            panic!();
+pub unsafe fn run(_flags: *mut c_void, program_path: *const c_char, _run_args: *const [*const c_char], os: Os) -> Option<()> {
+    match os {
+        Os::Windows => {
+            unreachable!();
         }
-        if !sh4::step(false) {
-            fprintf(stream, c!("Umimplemented instruction 0x%04X @ PC=%08X\n"), sh4::read16(sh4::CPU.pc) as c_uint, sh4::CPU.pc);
-            return None
+        Os::Linux => {
+            todo!();
+        }
+        Os::Darwin => {
+            // TODO: implement accepting command line arguments (although in the context of the Prizm,
+            // arguments are a pretty (Heian) alien concept...)
+            let stream = stdout();
+            let mut output_raw: String_Builder = zeroed();
+            let output: *mut String_Builder = &mut output_raw;
+            (*output).count = 0;
+            read_entire_file(program_path, output)?;
+
+
+            sh4::load_addin(*output, stream);
+            sh4::reset();
+
+            while sh4::CPU.pc != 0xFFFFFFFF { // The convetion is stop executing when pc == 0xFFFFFFFF
+                if sh4::CPU.pc == 0x80020070 {
+                    // TODO: Consider having a syscall handler that tries to use raylib for Bdisp syscalls
+                    // and other text related shenanigans. If anyone wants to have a little fun homework
+                    // exercice, I recommend that they look at the following pages I left here:
+                    //      - https://prizm.cemetech.net/Syscalls/ for a list of known syscalls on the
+                    //      Prizm
+                    //      - libb/sh4dsp-prizm.b has a list of all syscalls *used by B* and their
+                    //      parameters
+                    //      - https://prizm.cemetech.net/Technical_Documentation/Display/ for some basic
+                    //      display specs
+                    //      - https://git.planet-casio.com/Lephenixnoir/mq for a more complete Prizm
+                    //      emulator. Due to its nature (it runs gint add-ins, which are mostly independent
+                    //      from the Prizm OS), it mostly aims at emulating hardware, and not OS
+                    //      interfaces.A
+                    //      - https://shared-ptr.com/sh_insns.html for a general SHx instruction set. If
+                    //      you want to implement more instructions, ONLY follow those marked as SH4A or
+                    //      DSP. Do NOT try to implement ANY instructions linked to floating-point
+                    //      arithmetic.
+                    //
+                    let syscall_id: u32 = sh4::CPU.r[0];
+                    fprintf(stream, c!("UMIMPLEMENTED SYSCALL ID: %04X\n"), syscall_id as c_uint);
+                    panic!();
+                }
+                if !sh4::step(false) {
+                    fprintf(stream, c!("Umimplemented instruction 0x%04X @ PC=%08X\n"), sh4::read16(sh4::CPU.pc) as c_uint, sh4::CPU.pc);
+                    return None
+                }
+            }
+            let code = sh4::CPU.r[0] as c_uint;
+
+            if code != 0 {
+                return None;
+            }
         }
     }
-    let code = sh4::CPU.r[0] as c_uint;
 
-    if code != 0 {
-        return None;
-    }
     Some(())
 }
