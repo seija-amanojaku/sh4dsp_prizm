@@ -12,7 +12,6 @@ use crate::targets::{Os, TargetAPI};
 use crate::params::*;
 use crate::arena;
 
-pub static addin_offset: u32 = 0x300000;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -46,6 +45,7 @@ pub struct GAssembler {
     pub output: *mut String_Builder,
     pub functions: Array<FAssembler>,
     pub symbols: Array<FResolved>,
+    pub cur_addr: u32,
 
     pub text_segment: u32,
     pub data_segment: u32,
@@ -1418,7 +1418,7 @@ pub unsafe fn generate_function(name: *const c_char, _name_loc: Loc, params_coun
 
 pub unsafe fn generate_funcs(funcs: *const [Func], c: *const Program, gas: *mut GAssembler) -> u32 {
     // Start by generating start
-    let mut addr: u32 = (*gas).text_segment;
+    let mut addr: u32 = (*gas).cur_addr;
     for i in 0..funcs.len() {
         if strcmp((*funcs)[i].name, c!("start")) != 0 {
             continue;
@@ -1441,7 +1441,7 @@ pub unsafe fn generate_funcs(funcs: *const [Func], c: *const Program, gas: *mut 
         addr += func.output.count as u32;
         da_append(&mut (*gas).functions, func);
     }
-    (*gas).text_segment = addr;
+    (*gas).cur_addr = addr;
     return addr;
 }
 
@@ -1492,10 +1492,10 @@ pub unsafe fn generate_globals(globals: *const [Global], gas: *mut GAssembler) {
 
 pub unsafe fn generate_asm_funcs(gas: *mut GAssembler, asm_funcs: *const [AsmFunc]) {
     for i in 0..asm_funcs.len() {
-        if (*gas).text_segment % 4 != 0 { (*gas).text_segment += 4-((*gas).text_segment%4); }
+        if (*gas).cur_addr % 4 != 0 { (*gas).cur_addr += 4-((*gas).cur_addr%4); }
         let asm_func = (*asm_funcs)[i];
         let mut assembler: FAssembler = FAssembler {
-            base_address: (*gas).text_segment,
+            base_address: (*gas).cur_addr,
             global_asm: gas,
             unresolved_symbols: zeroed(),
             funcname: asm_func.name,
@@ -1508,7 +1508,7 @@ pub unsafe fn generate_asm_funcs(gas: *mut GAssembler, asm_funcs: *const [AsmFun
             // TODO
             assemble_statement(&mut assembler, stmt);
         }
-        (*gas).text_segment += assembler.output.count as u32;
+        (*gas).cur_addr += assembler.output.count as u32;
         da_append(&mut (*gas).functions, assembler);
     }
 }
@@ -1520,8 +1520,8 @@ pub unsafe fn provide_symbol(gassembler: *mut GAssembler, sym: *const c_char, va
 }
 
 pub unsafe fn generate_program(
-    flags: *mut c_void, c: *const Program, program_path: *const c_char, _garbage_base: *const c_char, os: Os,
-    _nostdlib: bool, _debug: bool,
+    flags: *mut c_void, c: *const Program, program_path: *const c_char, garbage_base: *const c_char, os: Os,
+    nostdlib: bool, _debug: bool,
 ) -> Option<()> {
     let mut output_raw: String_Builder = zeroed();
     let output: &mut String_Builder = &mut output_raw;
@@ -1531,8 +1531,17 @@ pub unsafe fn generate_program(
         symbols: zeroed(),
         output: output,         // TODO
         flags: *g3aflags,
-        text_segment: 0x300000, data_segment: 0x08100010
+        text_segment: 0, data_segment: 0, cur_addr: 0,
+
     };
+
+    // prizm
+    if os == Os::Darwin {
+        gassembler.text_segment = 0x300000;
+        gassembler.data_segment = 0x08100010;
+        gassembler.cur_addr = 0x300000;
+    }
+
     // TODO: Different ABIs (I could think Renesas v. GCC instead of the custom one here)
     generate_funcs(da_slice((*c).funcs), c, &mut gassembler);
     generate_asm_funcs(&mut gassembler, da_slice((*c).asm_funcs));
@@ -1552,8 +1561,9 @@ pub unsafe fn generate_program(
     // Resolve globals
     // TODO: Manage unresolved ones
 
+
     let start = gassembler.data_segment;
-    provide_symbol(&mut gassembler, c!("data_phystart"), (*output).count as u32 + addin_offset);
+    provide_symbol(&mut gassembler, c!("data_phystart"), (*output).count as u32 + gassembler.text_segment);
     provide_symbol(&mut gassembler, c!("data_vrtstart"), gassembler.data_segment);
     generate_data_section(da_slice((*c).data), &mut gassembler);
     generate_globals(da_slice((*c).globals), &mut gassembler);
@@ -1577,11 +1587,15 @@ pub unsafe fn generate_program(
 
                 if strcmp(unresolved.symbol.items, res.symbol.items) == 0 {
                     found = true;
-                    let off: u32 = (func.base_address-addin_offset) + unresolved.offset;
+                    let off: u32 = (func.base_address-gassembler.text_segment) + unresolved.offset;
                     rewrite_u32(output, off as usize, res.val, false);
+                    log(Log_Level::INFO, c!("symbol '%s' at 0x%x"), unresolved.symbol.items, res.val);
+                    log(Log_Level::INFO, c!("base_addr = 0x%x"), func.base_address);
+                    log(Log_Level::INFO, c!("addin_offset = 0x%x"), gassembler.text_segment);
+                    log(Log_Level::INFO, c!("unresolved.offset = 0x%x"), unresolved.offset);
                 }
             }
-            if !found {
+            if !found && os == Os::Darwin {
                 log(Log_Level::ERROR, c!("sh4: unknown symbol '%s'"), unresolved.symbol.items);
                 abort();
             }
@@ -1591,56 +1605,196 @@ pub unsafe fn generate_program(
     match os {
         Os::Windows => { unreachable!(); }
         Os::Darwin  => { generate_g3a(output, g3aflags, program_path); }
-        Os::Linux   => { generate_elf(output, program_path); }
+        Os::Linux   => { generate_elf(output, program_path, garbage_base, nostdlib, gassembler); }
     }
 
     Some(())
 }
 
 
-pub unsafe fn generate_elf(code: *mut String_Builder, output_file: *const c_char) -> Option<()> {
+pub unsafe fn generate_elf(code: *mut String_Builder, output_file: *const c_char, garbage_base: *const c_char, nostdlib: bool, gassembler: GAssembler) -> Option<()> {
     let mut out: String_Builder = zeroed();
+    let mut strings: String_Builder = zeroed();
+    let mut symtab: String_Builder = zeroed();
+    let mut symtab_str: String_Builder = zeroed();
     let code_size = (*(code)).count as u32;
+
+
+    da_append(&mut strings, 0);
+    sb_appendf(&mut strings, c!(".text"));
+    da_append(&mut strings, 0);
+    sb_appendf(&mut strings, c!(".symtab"));
+    da_append(&mut strings, 0);
+    sb_appendf(&mut strings, c!(".strtab"));
+    da_append(&mut strings, 0);
+    sb_appendf(&mut strings, c!(".shstrtab"));
+    da_append(&mut strings, 0);
+
+
+    // Symbol Table
+
+    da_append(&mut symtab_str, 0);
+    let mut stridx = symtab_str.count;
+
+    // NULL
+    write_u32(&mut symtab, 0, false); // name
+    write_u32(&mut symtab, 0, false); // value
+    write_u32(&mut symtab, 0, false); // size
+    write_u8(&mut symtab, 0, false);  // info
+    write_u8(&mut symtab, 0, false);  // other
+    write_u16(&mut symtab, 0, false); // shndx
+
+    for j in 0..gassembler.functions.count {
+        // Look through every function
+        let func: FAssembler = *gassembler.functions.items.add(j);
+
+        // TODO: unresolved symbols
+
+        // TODO: external variables
+        write_u32(&mut symtab, stridx as u32, false);     // name
+        write_u32(&mut symtab, func.base_address, false); // value
+        write_u32(&mut symtab, code_size, false);         // size
+        write_u8(&mut symtab, 0x12, false);               // Global & Function
+        write_u8(&mut symtab, 0, false);                  // other
+        write_u16(&mut symtab, 1, false);                 // .text
+
+        sb_appendf(&mut symtab_str, func.funcname);
+        da_append(&mut symtab_str, 0);
+        stridx += strlen(func.funcname) + 1;
+    }
+
+
+    let strtab_offset = 84 + code_size;
+    let symtab_offset = strtab_offset + strings.count as u32;
+    let symtabstr_offset = symtab_offset + symtab.count as u32;
+    let shdr_offset = symtabstr_offset + symtab_str.count as u32;
 
     // ELF Header
     write_u8(&mut out, 0x7F, false);
     write_string(&mut out, c!("ELF"), false);
-    write_u8(&mut out, 1, false);         // 32 bit
-    write_u8(&mut out, 2, false);         // msb
-    write_u8(&mut out, 1, false);         // VERSION
-    write_u8(&mut out, 0, false);         // OS/ABI: None/SystemV
-    write_u64(&mut out, 0, false);        // ABI Version + Padding
-    write_u16(&mut out, 2, false);        // Executable
-    write_u16(&mut out, 0x2A, false);     // SuperH
-    write_u32(&mut out, 1, false);        // ELF Version
-    write_u32(&mut out, 0x400054, false); // Entry point offset
-    write_u32(&mut out, 52, false);       // Program Header Table offset
-    write_u32(&mut out, 0x0, false);      // Section Header Table offset
-    write_u32(&mut out, 0, false);        // Flags
-    write_u16(&mut out, 52, false);       // Elf header size
-    write_u16(&mut out, 32, false);       // Program header size
-    write_u16(&mut out, 1, false);        // Program header count
-    write_u16(&mut out, 0, false);        // Section header size
-    write_u16(&mut out, 0, false);        // Section header count
-    write_u16(&mut out, 0, false);        // String table index in section header
+    write_u8(&mut out, 1, false);            // 32 bit
+    write_u8(&mut out, 2, false);            // msb
+    write_u8(&mut out, 1, false);            // VERSION
+    write_u8(&mut out, 0, false);            // OS/ABI: None/SystemV
+    write_u64(&mut out, 0, false);           // ABI Version + Padding
+    write_u16(&mut out, 1, false);           // Relocatable
+    write_u16(&mut out, 0x2A, false);        // SuperH
+    write_u32(&mut out, 1, false);           // ELF Version
+    write_u32(&mut out, 0, false);           // Entry point offset
+    write_u32(&mut out, 52, false);          // Program Header Table offset
+    write_u32(&mut out, shdr_offset, false); // Section Header Table offset
+    write_u32(&mut out, 0, false);           // Flags
+    write_u16(&mut out, 52, false);          // Elf header size
+    write_u16(&mut out, 32, false);          // Program header size
+    write_u16(&mut out, 1, false);           // Program header count
+    write_u16(&mut out, 40, false);          // Section header size
+    write_u16(&mut out, 5, false);           // Section header count
+    write_u16(&mut out, 4, false);           // String table index in section header
 
     // Program Header
     write_u32(&mut out, 0x1, false);            // Loadable Segment
     write_u32(&mut out, 0, false);              // Offset in file
-    write_u32(&mut out, 0x400000, false);       // Virtual Address
-    write_u32(&mut out, 0x400000, false);       // Physical Address
+    write_u32(&mut out, 0, false);              // Virtual Address
+    write_u32(&mut out, 0, false);              // Physical Address
     write_u32(&mut out, 84 + code_size, false); // Segment size in file (in bytes)
     write_u32(&mut out, 84 + code_size, false); // Segment size in memory
     write_u32(&mut out, 0x5, false);            // Executable & Readable
-    write_u32(&mut out, 0x10000, false);        // Alignment
+    write_u32(&mut out, 0, false);              // Alignment
 
+
+    // Code
     // Here, we assume the code is aligned to 4.
     for i in 0..(*code).count {
         write_u8(&mut out, *((*code).items.add(i)) as u8, false);
     }
 
+    // Strings
+    for i in 0..strings.count {
+        write_u8(&mut out, (*(strings).items.add(i)) as u8, false);
+    }
 
-    write_entire_file(output_file, out.items as *const c_void, out.count)?;
+    // Symbols
+    for i in 0..symtab.count {
+        write_u8(&mut out, (*(symtab).items.add(i)) as u8, false);
+    }
+
+    // Symbol strings
+    for i in 0..symtab_str.count {
+        write_u8(&mut out, (*(symtab_str).items.add(i)) as u8, false);
+    }
+
+    // Section Header
+
+    // NULL section
+    for _ in 0..40 {
+        write_u8(&mut out, 0, false);
+    }
+
+    // .text
+    write_u32(&mut out, 1, false);         // Name
+    write_u32(&mut out, 0x1, false);       // Program Data
+    write_u32(&mut out, 0x6, false);       // Allocatable & Executable
+    write_u32(&mut out, 0, false);         // Virtual Address
+    write_u32(&mut out, 84, false);        // Offset in file
+    write_u32(&mut out, code_size, false); // Section size
+    write_u32(&mut out, 0x0, false);       // Link
+    write_u32(&mut out, 0x0, false);       // Info
+    write_u32(&mut out, 0, false);         // Alignment
+    write_u32(&mut out, 0x0, false);       // Entry size
+
+    // .symtab
+    write_u32(&mut out, 7, false);                   // Name
+    write_u32(&mut out, 0x2, false);                 // Symbol Table
+    write_u32(&mut out, 0x0, false);                 // Permisions
+    write_u32(&mut out, 0x0, false);                 // Virtual Address
+    write_u32(&mut out, symtab_offset, false);       // Offset in file
+    write_u32(&mut out, symtab.count as u32, false); // Section size
+    write_u32(&mut out, 3, false);                   // Link
+    write_u32(&mut out, 1, false);                   // Info
+    write_u32(&mut out, 0, false);                   // Alignment
+    write_u32(&mut out, 16, false);                  // Entry size
+
+    // .strtab
+    write_u32(&mut out, 15, false);                      // Name
+    write_u32(&mut out, 0x3, false);                     // Symbol Table
+    write_u32(&mut out, 0x0, false);                     // Permisions
+    write_u32(&mut out, 0x0, false);                     // Virtual Address
+    write_u32(&mut out, symtabstr_offset, false);        // Offset in file
+    write_u32(&mut out, symtab_str.count as u32, false); // Section size
+    write_u32(&mut out, 0x0, false);                     // Link
+    write_u32(&mut out, 0x0, false);                     // Info
+    write_u32(&mut out, 0x10000, false);                 // Alignment
+    write_u32(&mut out, 0, false);                       // Entry size
+
+    // .strtab
+    write_u32(&mut out, 23, false);                   // Name
+    write_u32(&mut out, 0x3, false);                  // String table
+    write_u32(&mut out, 0x0, false);                  // Permisions
+    write_u32(&mut out, 0x0, false);                  // Virtual Address
+    write_u32(&mut out, strtab_offset, false);        // Offset in file
+    write_u32(&mut out, strings.count as u32, false); // Section size
+    write_u32(&mut out, 0x0, false);                  // Link
+    write_u32(&mut out, 0x0, false);                  // Info
+    write_u32(&mut out, 0, false);                    // Alignment
+    write_u32(&mut out, 0x0, false);                  // Entry size
+
+    let output_obj_path = temp_sprintf(c!("%s.o"), garbage_base);
+    write_entire_file(output_obj_path, out.items as *const c_void, out.count)?;
+
+    let cc = c!("sh4eb-linux-musl-gcc"); // TODO: make cc customizable
+
+    let mut cmd: Cmd = zeroed();
+    cmd_append! {
+        &mut cmd,
+        cc, c!("-static"), c!("-no-pie"), c!("-g"), c!("-o"), output_file, output_obj_path,
+    }
+
+    if nostdlib {
+       cmd_append!(&mut cmd, c!("-nostdlib"));
+    }
+
+    if !cmd_run_sync_and_reset(&mut cmd) { return None; }
+
     Some(())
 }
 
