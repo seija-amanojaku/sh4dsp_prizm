@@ -29,7 +29,7 @@ pub struct G3AFlags {
 pub struct FUnresolved {
     // An offset _within_ the function
     pub offset: u32,
-    pub symbol: String_Builder
+    pub symbol: String_Builder,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -152,7 +152,7 @@ pub unsafe fn usage(params: *const [Param]) {
 pub unsafe fn require_symbol(asm: *mut FAssembler, symbol: *const c_char) {
     let mut symb: FUnresolved = FUnresolved {
         offset: (*asm).output.count as u32,
-        symbol: zeroed()
+        symbol: zeroed(),
     };
     sb_appendf(&mut symb.symbol, c!("%s"), symbol);
     da_append(&mut (*asm).unresolved_symbols, symb);
@@ -1562,11 +1562,15 @@ pub unsafe fn generate_program(
     provide_symbol(&mut gassembler, c!("data_phystart"), (*output).count as u32 + gassembler.text_segment);
     provide_symbol(&mut gassembler, c!("data_vrtstart"), gassembler.data_segment);
 
-    // We do not set gassembler.data_segment right away, because generate_data_section depends on
-    // it for offset
-    let data_offset = (*gassembler.output).count as u32;
-    generate_data_section(da_slice((*c).data), &mut gassembler);
-    gassembler.data_segment = data_offset;
+    if os == Os::Linux {
+        // We do not set gassembler.data_segment right away, because generate_data_section depends on
+        // it for offset
+        let data_offset = (*gassembler.output).count as u32;
+        generate_data_section(da_slice((*c).data), &mut gassembler);
+        gassembler.data_segment = data_offset;
+    } else {
+        generate_data_section(da_slice((*c).data), &mut gassembler);
+    }
 
     generate_globals(da_slice((*c).globals), &mut gassembler);
     provide_symbol(&mut gassembler, c!("data_size"), gassembler.data_segment - start);
@@ -1576,30 +1580,28 @@ pub unsafe fn generate_program(
     provide_symbol(&mut gassembler, c!("bss_size"), 64<<10);
 
     // Resolve symbols
-    for j in 0..gassembler.functions.count {
-        // Look through every function
-        let func: FAssembler = *gassembler.functions.items.add(j);
+    if os == Os::Darwin {
+        for j in 0..gassembler.functions.count {
+            // Look through every function
+            let func: FAssembler = *gassembler.functions.items.add(j);
 
-        for k in 0..func.unresolved_symbols.count {
-            let unresolved: FUnresolved = *func.unresolved_symbols.items.add(k);
-            let mut found: bool = false;
+            for k in 0..func.unresolved_symbols.count {
+                let unresolved: FUnresolved = *func.unresolved_symbols.items.add(k);
+                let mut found: bool = false;
 
-            for i in 0..gassembler.symbols.count {
-                let res: FResolved = *(gassembler.symbols.items.add(i));
+                for i in 0..gassembler.symbols.count {
+                    let res: FResolved = *(gassembler.symbols.items.add(i));
 
-                if strcmp(unresolved.symbol.items, res.symbol.items) == 0 {
-                    found = true;
-                    let off: u32 = (func.base_address-gassembler.text_segment) + unresolved.offset;
-                    rewrite_u32(output, off as usize, res.val, false);
-                    log(Log_Level::INFO, c!("symbol '%s' at 0x%x"), unresolved.symbol.items, res.val);
-                    log(Log_Level::INFO, c!("base_addr = 0x%x"), func.base_address);
-                    log(Log_Level::INFO, c!("addin_offset = 0x%x"), gassembler.text_segment);
-                    log(Log_Level::INFO, c!("unresolved.offset = 0x%x"), unresolved.offset);
+                    if strcmp(unresolved.symbol.items, res.symbol.items) == 0 {
+                        found = true;
+                        let off: u32 = (func.base_address-gassembler.text_segment) + unresolved.offset;
+                        rewrite_u32(output, off as usize, res.val, false);
+                    }
                 }
-            }
-            if !found && os == Os::Darwin {
-                log(Log_Level::ERROR, c!("sh4: unknown symbol '%s'"), unresolved.symbol.items);
-                abort();
+                if !found && os == Os::Darwin {
+                    log(Log_Level::ERROR, c!("sh4: unknown symbol '%s'"), unresolved.symbol.items);
+                    abort();
+                }
             }
         }
     }
@@ -1613,6 +1615,32 @@ pub unsafe fn generate_program(
     Some(())
 }
 
+pub unsafe fn is_local_label(symbol: String_Builder) -> bool {
+    for i in 0..symbol.count {
+        if *symbol.items.add(i) == b'.' as i8 {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Only for Linux
+pub unsafe fn is_libb_intrinsic(symbol: String_Builder) -> bool {
+    if strcmp(c!("getmchar"), symbol.items) == 0 {
+        return true;
+    } else if strcmp(c!("setmchar"), symbol.items) == 0 {
+        return true;
+    } else if strcmp(c!("getmchar"), symbol.items) == 0{
+        return true;
+    } else if strcmp(c!("char"), symbol.items) == 0{
+        return true;
+    } else if strcmp(c!("intrisic_div"), symbol.items) == 0 {
+        return true;
+    } else if strcmp(c!("intrisic_mod"), symbol.items) == 0 {
+        return true;
+    }
+    return false;
+}
 
 pub unsafe fn generate_elf(code: *mut String_Builder, output_file: *const c_char, garbage_base: *const c_char, nostdlib: bool, gassembler: GAssembler) -> Option<()> {
     let mut out: String_Builder = zeroed();
@@ -1641,6 +1669,8 @@ pub unsafe fn generate_elf(code: *mut String_Builder, output_file: *const c_char
     da_append(&mut symtab_str, 0);
     let mut stridx = symtab_str.count;
 
+    let mut sym_idx = 0;
+
     // NULL
     write_u32(&mut symtab, 0, false); // name
     write_u32(&mut symtab, 0, false); // value
@@ -1648,8 +1678,42 @@ pub unsafe fn generate_elf(code: *mut String_Builder, output_file: *const c_char
     write_u8(&mut symtab, 0, false);  // info
     write_u8(&mut symtab, 0, false);  // other
     write_u16(&mut symtab, 0, false); // shndx
+    sym_idx += 1;
 
-    let mut sym_idx = 1;
+    // Local symbols
+    for j in 0..gassembler.functions.count {
+        // Look through every function
+        let func: FAssembler = *gassembler.functions.items.add(j);
+
+        for k in 0..func.unresolved_symbols.count {
+            let unresolved: FUnresolved = *func.unresolved_symbols.items.add(k);
+
+            if is_local_label(unresolved.symbol) {
+                log(Log_Level::INFO, c!("local: %.*s"), unresolved.symbol.count, unresolved.symbol.items);
+                let off: u32 = (func.base_address-gassembler.text_segment) + unresolved.offset;
+
+                write_u32(&mut symtab, stridx as u32, false);
+                write_u32(&mut symtab, off, false);
+                write_u32(&mut symtab, 0, false);
+                write_u8(&mut  symtab, 0, false);
+                write_u8(&mut  symtab, 0, false);
+                write_u16(&mut symtab, 1, false);   // .text
+
+                sb_appendf(&mut symtab_str, c!("%.*s"),
+                    unresolved.symbol.count, unresolved.symbol.items);
+                da_append(&mut symtab_str, 0);
+                stridx += unresolved.symbol.count + 1;
+                sym_idx += 1;
+
+                write_u32(&mut rel, unresolved.offset, false);   // offset
+                write_u32(&mut rel, (sym_idx << 8) | 1, false);  // info: R_SH_DIR32
+                write_u32(&mut rel, 0, false);                   // addend
+            }
+        }
+    }
+
+    // Global symbols
+    let first_global_symbol_idx = sym_idx;
     let mut data_sym_idx = 0;
     if gassembler.data_segment != 0 {
         data_sym_idx = sym_idx;
@@ -1674,8 +1738,11 @@ pub unsafe fn generate_elf(code: *mut String_Builder, output_file: *const c_char
          for k in 0..func.unresolved_symbols.count {
              let unresolved: FUnresolved = *func.unresolved_symbols.items.add(k);
 
-             let rel_sym_idx;
+             if is_local_label(unresolved.symbol) || is_libb_intrinsic(unresolved.symbol){
+                 continue; // We already added them
+             }
 
+             let rel_sym_idx;
              if strcmp(unresolved.symbol.items, c!("<data>")) == 0 {
                  rel_sym_idx = data_sym_idx;
              } else {
@@ -1694,17 +1761,15 @@ pub unsafe fn generate_elf(code: *mut String_Builder, output_file: *const c_char
                  sym_idx += 1;
              }
 
-             log(Log_Level::INFO, c!("rel 0x%d"), unresolved.offset);
              write_u32(&mut rel, unresolved.offset, false);       // offset
              write_u32(&mut rel, (rel_sym_idx << 8) | 1, false);  // info: R_SH_DIR32
              write_u32(&mut rel, 0, false);                       // addend
          }
 
-        // TODO: external variables
         write_u32(&mut symtab, stridx as u32, false);     // name
         write_u32(&mut symtab, func.base_address, false); // value
         write_u32(&mut symtab, code_size, false);         // size
-        write_u8(&mut symtab, 0x12, false);               // Global & Function
+        write_u8(&mut symtab, 0x12, false);               // GLOBAL FUNCTION
         write_u8(&mut symtab, 0, false);                  // other
         write_u16(&mut symtab, 1, false);                 // .text
 
@@ -1758,6 +1823,7 @@ pub unsafe fn generate_elf(code: *mut String_Builder, output_file: *const c_char
         write_u8(&mut out, (*(symtab).items.add(i)) as u8, false);
     }
 
+
     // Symbol strings
     for i in 0..symtab_str.count {
         write_u8(&mut out, (*(symtab_str).items.add(i)) as u8, false);
@@ -1807,7 +1873,7 @@ pub unsafe fn generate_elf(code: *mut String_Builder, output_file: *const c_char
     write_u32(&mut out, symtab_offset, false);       // Offset in file
     write_u32(&mut out, symtab.count as u32, false); // Section size
     write_u32(&mut out, 4, false);                   // Link
-    write_u32(&mut out, 1, false);                   // Info
+    write_u32(&mut out, first_global_symbol_idx, false); // Info
     write_u32(&mut out, 4, false);                   // Alignment
     write_u32(&mut out, 16, false);                  // Entry size
 
