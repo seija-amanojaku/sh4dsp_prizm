@@ -156,7 +156,7 @@ pub unsafe fn require_symbol(asm: *mut FAssembler, symbol: *const c_char) {
     };
     sb_appendf(&mut symb.symbol, c!("%s"), symbol);
     da_append(&mut (*asm).unresolved_symbols, symb);
-    asm_write32(asm, 0xFFFF_FFFF);
+    asm_write32(asm, 0); // Is it fine if this is not 0xFFFF_FFFF?
 }
 
 pub unsafe fn align(s: *mut String_Builder, size: usize) {
@@ -1532,7 +1532,6 @@ pub unsafe fn generate_program(
         output: output,         // TODO
         flags: *g3aflags,
         text_segment: 0, data_segment: 0, cur_addr: 0,
-
     };
 
     // prizm
@@ -1559,13 +1558,16 @@ pub unsafe fn generate_program(
     }
 
     // Resolve globals
-    // TODO: Manage unresolved ones
-
-
     let start = gassembler.data_segment;
     provide_symbol(&mut gassembler, c!("data_phystart"), (*output).count as u32 + gassembler.text_segment);
     provide_symbol(&mut gassembler, c!("data_vrtstart"), gassembler.data_segment);
+
+    // We do not set gassembler.data_segment right away, because generate_data_section depends on
+    // it for offset
+    let data_offset = (*gassembler.output).count as u32;
     generate_data_section(da_slice((*c).data), &mut gassembler);
+    gassembler.data_segment = data_offset;
+
     generate_globals(da_slice((*c).globals), &mut gassembler);
     provide_symbol(&mut gassembler, c!("data_size"), gassembler.data_segment - start);
 
@@ -1617,11 +1619,14 @@ pub unsafe fn generate_elf(code: *mut String_Builder, output_file: *const c_char
     let mut strings: String_Builder = zeroed();
     let mut symtab: String_Builder = zeroed();
     let mut symtab_str: String_Builder = zeroed();
+    let mut rel: String_Builder = zeroed();
     let code_size = (*(code)).count as u32;
 
 
     da_append(&mut strings, 0);
     sb_appendf(&mut strings, c!(".text"));
+    da_append(&mut strings, 0);
+    sb_appendf(&mut strings, c!(".rela.text"));
     da_append(&mut strings, 0);
     sb_appendf(&mut strings, c!(".symtab"));
     da_append(&mut strings, 0);
@@ -1644,11 +1649,56 @@ pub unsafe fn generate_elf(code: *mut String_Builder, output_file: *const c_char
     write_u8(&mut symtab, 0, false);  // other
     write_u16(&mut symtab, 0, false); // shndx
 
+    let mut sym_idx = 1;
+    let mut data_sym_idx = 0;
+    if gassembler.data_segment != 0 {
+        data_sym_idx = sym_idx;
+
+        write_u32(&mut symtab, stridx as u32, false);
+        write_u32(&mut symtab, gassembler.data_segment, false);
+        write_u32(&mut symtab, 0, false);
+        write_u8(&mut symtab, 0x11, false); // GLOBAL OBJECT
+        write_u8(&mut symtab, 0, false);
+        write_u16(&mut symtab, 1, false);   // .text
+
+        sb_appendf(&mut symtab_str, c!("<data>"));
+        da_append(&mut symtab_str, 0);
+        stridx += strlen(c!("<data>")) + 1;
+        sym_idx += 1;
+    }
+
     for j in 0..gassembler.functions.count {
         // Look through every function
         let func: FAssembler = *gassembler.functions.items.add(j);
 
-        // TODO: unresolved symbols
+         for k in 0..func.unresolved_symbols.count {
+             let unresolved: FUnresolved = *func.unresolved_symbols.items.add(k);
+
+             let rel_sym_idx;
+
+             if strcmp(unresolved.symbol.items, c!("<data>")) == 0 {
+                 rel_sym_idx = data_sym_idx;
+             } else {
+                 rel_sym_idx = sym_idx;
+                 write_u32(&mut symtab, stridx as u32, false); // name
+                 write_u32(&mut symtab, 0, false);             // value
+                 write_u32(&mut symtab, 0, false);             // size
+                 write_u8(&mut symtab, 0x12, false);           // GLOBAL FUNCTION
+                 write_u8(&mut symtab, 0, false);              // other
+                 write_u16(&mut symtab, 0, false);             // undefined
+
+                 sb_appendf(&mut symtab_str, c!("%.*s"),
+                     unresolved.symbol.count, unresolved.symbol.items);
+                 da_append(&mut symtab_str, 0);
+                 stridx += unresolved.symbol.count + 1;
+                 sym_idx += 1;
+             }
+
+             log(Log_Level::INFO, c!("rel 0x%d"), unresolved.offset);
+             write_u32(&mut rel, unresolved.offset, false);       // offset
+             write_u32(&mut rel, (rel_sym_idx << 8) | 1, false);  // info: R_SH_DIR32
+             write_u32(&mut rel, 0, false);                       // addend
+         }
 
         // TODO: external variables
         write_u32(&mut symtab, stridx as u32, false);     // name
@@ -1664,10 +1714,11 @@ pub unsafe fn generate_elf(code: *mut String_Builder, output_file: *const c_char
     }
 
 
-    let strtab_offset = 84 + code_size;
+    let strtab_offset = 52 + code_size;
     let symtab_offset = strtab_offset + strings.count as u32;
     let symtabstr_offset = symtab_offset + symtab.count as u32;
-    let shdr_offset = symtabstr_offset + symtab_str.count as u32;
+    let rel_offset = symtabstr_offset + symtab_str.count as u32;
+    let shdr_offset = rel_offset + rel.count as u32;
 
     // ELF Header
     write_u8(&mut out, 0x7F, false);
@@ -1681,26 +1732,15 @@ pub unsafe fn generate_elf(code: *mut String_Builder, output_file: *const c_char
     write_u16(&mut out, 0x2A, false);        // SuperH
     write_u32(&mut out, 1, false);           // ELF Version
     write_u32(&mut out, 0, false);           // Entry point offset
-    write_u32(&mut out, 52, false);          // Program Header Table offset
+    write_u32(&mut out, 0, false);           // Program Header Table offset
     write_u32(&mut out, shdr_offset, false); // Section Header Table offset
     write_u32(&mut out, 0, false);           // Flags
     write_u16(&mut out, 52, false);          // Elf header size
-    write_u16(&mut out, 32, false);          // Program header size
-    write_u16(&mut out, 1, false);           // Program header count
+    write_u16(&mut out, 0, false);           // Program header size
+    write_u16(&mut out, 0, false);           // Program header count
     write_u16(&mut out, 40, false);          // Section header size
-    write_u16(&mut out, 5, false);           // Section header count
-    write_u16(&mut out, 4, false);           // String table index in section header
-
-    // Program Header
-    write_u32(&mut out, 0x1, false);            // Loadable Segment
-    write_u32(&mut out, 0, false);              // Offset in file
-    write_u32(&mut out, 0, false);              // Virtual Address
-    write_u32(&mut out, 0, false);              // Physical Address
-    write_u32(&mut out, 84 + code_size, false); // Segment size in file (in bytes)
-    write_u32(&mut out, 84 + code_size, false); // Segment size in memory
-    write_u32(&mut out, 0x5, false);            // Executable & Readable
-    write_u32(&mut out, 0, false);              // Alignment
-
+    write_u16(&mut out, 6, false);           // Section header count
+    write_u16(&mut out, 5, false);           // String table index in section header
 
     // Code
     // Here, we assume the code is aligned to 4.
@@ -1723,6 +1763,11 @@ pub unsafe fn generate_elf(code: *mut String_Builder, output_file: *const c_char
         write_u8(&mut out, (*(symtab_str).items.add(i)) as u8, false);
     }
 
+    // Relocations
+    for i in 0..rel.count {
+        write_u8(&mut out, (*(rel).items.add(i)) as u8, false);
+    }
+
     // Section Header
 
     // NULL section
@@ -1735,27 +1780,39 @@ pub unsafe fn generate_elf(code: *mut String_Builder, output_file: *const c_char
     write_u32(&mut out, 0x1, false);       // Program Data
     write_u32(&mut out, 0x6, false);       // Allocatable & Executable
     write_u32(&mut out, 0, false);         // Virtual Address
-    write_u32(&mut out, 84, false);        // Offset in file
+    write_u32(&mut out, 52, false);        // Offset in file
     write_u32(&mut out, code_size, false); // Section size
     write_u32(&mut out, 0x0, false);       // Link
     write_u32(&mut out, 0x0, false);       // Info
-    write_u32(&mut out, 0, false);         // Alignment
+    write_u32(&mut out, 4, false);         // Alignment
     write_u32(&mut out, 0x0, false);       // Entry size
 
+    // .rela.text
+    write_u32(&mut out, 7, false);                // Name
+    write_u32(&mut out, 0x4, false);              // Rela
+    write_u32(&mut out, 0x40, false);             // Info
+    write_u32(&mut out, 0, false);                // Virtual Address
+    write_u32(&mut out, rel_offset, false);       // Offset in file
+    write_u32(&mut out, rel.count as u32, false); // Section size
+    write_u32(&mut out, 3, false);                // Link
+    write_u32(&mut out, 1, false);                // Info
+    write_u32(&mut out, 4, false);                // Alignment
+    write_u32(&mut out, 12, false);               // Entry size
+
     // .symtab
-    write_u32(&mut out, 7, false);                   // Name
+    write_u32(&mut out, 18, false);                  // Name
     write_u32(&mut out, 0x2, false);                 // Symbol Table
     write_u32(&mut out, 0x0, false);                 // Permisions
     write_u32(&mut out, 0x0, false);                 // Virtual Address
     write_u32(&mut out, symtab_offset, false);       // Offset in file
     write_u32(&mut out, symtab.count as u32, false); // Section size
-    write_u32(&mut out, 3, false);                   // Link
+    write_u32(&mut out, 4, false);                   // Link
     write_u32(&mut out, 1, false);                   // Info
-    write_u32(&mut out, 0, false);                   // Alignment
+    write_u32(&mut out, 4, false);                   // Alignment
     write_u32(&mut out, 16, false);                  // Entry size
 
     // .strtab
-    write_u32(&mut out, 15, false);                      // Name
+    write_u32(&mut out, 26, false);                      // Name
     write_u32(&mut out, 0x3, false);                     // Symbol Table
     write_u32(&mut out, 0x0, false);                     // Permisions
     write_u32(&mut out, 0x0, false);                     // Virtual Address
@@ -1763,11 +1820,11 @@ pub unsafe fn generate_elf(code: *mut String_Builder, output_file: *const c_char
     write_u32(&mut out, symtab_str.count as u32, false); // Section size
     write_u32(&mut out, 0x0, false);                     // Link
     write_u32(&mut out, 0x0, false);                     // Info
-    write_u32(&mut out, 0x10000, false);                 // Alignment
-    write_u32(&mut out, 0, false);                       // Entry size
+    write_u32(&mut out, 1, false);                       // Alignment
+    write_u32(&mut out, 0, false);                      // Entry size
 
-    // .strtab
-    write_u32(&mut out, 23, false);                   // Name
+    // .shstrtab
+    write_u32(&mut out, 34, false);                   // Name
     write_u32(&mut out, 0x3, false);                  // String table
     write_u32(&mut out, 0x0, false);                  // Permisions
     write_u32(&mut out, 0x0, false);                  // Virtual Address
@@ -1775,7 +1832,7 @@ pub unsafe fn generate_elf(code: *mut String_Builder, output_file: *const c_char
     write_u32(&mut out, strings.count as u32, false); // Section size
     write_u32(&mut out, 0x0, false);                  // Link
     write_u32(&mut out, 0x0, false);                  // Info
-    write_u32(&mut out, 0, false);                    // Alignment
+    write_u32(&mut out, 1, false);                    // Alignment
     write_u32(&mut out, 0x0, false);                  // Entry size
 
     let output_obj_path = temp_sprintf(c!("%s.o"), garbage_base);
@@ -2811,13 +2868,27 @@ pub mod sh4 {
 
 }
 
-pub unsafe fn run(_flags: *mut c_void, program_path: *const c_char, _run_args: *const [*const c_char], os: Os) -> Option<()> {
+pub unsafe fn run(_flags: *mut c_void, program_path: *const c_char, run_args: *const [*const c_char], os: Os) -> Option<()> {
     match os {
         Os::Windows => {
             unreachable!();
         }
         Os::Linux => {
-            todo!();
+            let mut cmd: Cmd = zeroed();
+            // if the user does `b program.b -run` the compiler tries to run `program` which is not possible on Linux. It has to be `./program`.
+            let run_path: *const c_char;
+            if (strchr(program_path, '/' as c_int)).is_null() {
+                run_path = temp_sprintf(c!("./%s"), program_path);
+            } else {
+                run_path = program_path;
+            }
+
+            // TODO: should be customizable
+            let emu = c!("qemu-sh4eb");
+            cmd_append! {&mut cmd, emu};
+            cmd_append! {&mut cmd, run_path}
+            da_append_many(&mut cmd, run_args);
+            if !cmd_run_sync_and_reset(&mut cmd) { return None; }
         }
         Os::Darwin => {
             // TODO: implement accepting command line arguments (although in the context of the Prizm,
